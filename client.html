@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WebRTC Test Client with Chat & Screen Share</title>
+    <style>
+        .container {
+            display: flex;
+            gap: 20px;
+        }
+        .video-box, .chat-box {
+            border: 1px solid #ccc;
+            padding: 10px;
+        }
+        #chatLog {
+            height: 250px;
+            overflow-y: scroll;
+            border: 1px solid #eee;
+            padding: 5px;
+            margin-bottom: 10px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Go Signaling Test Client</h1>
+    <input type="text" id="room" value="testRoom" placeholder="Room ID">
+    <input type="text" id="user" value="User1" placeholder="User ID">
+    <button onclick="joinRoom()">Join Room</button>
+    <button id="screenShareBtn" onclick="toggleScreenShare()" disabled>Start Screen Share</button>
+    <br><br>
+    
+    <div class="container">
+        <div class="video-box">
+            <h3>Local Stream</h3>
+            <video id="localVideo" autoplay muted style="width: 350px; border: 2px solid green;"></video>
+            <h3>Remote Stream</h3>
+            <video id="remoteVideo" autoplay style="width: 350px; border: 2px solid red;"></video>
+        </div>
+
+        <div class="chat-box">
+            <h3>Live Chat (WebRTC Data Channel)</h3>
+            <div id="chatLog"></div>
+            <input type="text" id="chatInput" placeholder="Type a message..." style="width: 80%;" disabled>
+            <button onclick="sendChatMessage()" disabled>Send</button>
+
+            <p>Remote User Activity: <span id="remoteActivity">...</span></p>
+        </div>
+    </div>
+
+    <script>
+        const roomInput = document.getElementById('room');
+        const userInput = document.getElementById('user');
+        const localVideo = document.getElementById('localVideo');
+        const remoteVideo = document.getElementById('remoteVideo');
+        const screenShareBtn = document.getElementById('screenShareBtn');
+        const chatLog = document.getElementById('chatLog');
+        const chatInput = document.getElementById('chatInput');
+        const remoteActivitySpan = document.getElementById('remoteActivity');
+        const sendChatButton = document.querySelector('.chat-box button');
+
+        let ws = null;
+        let pc = null;
+        let localStream = null;
+        let dataChannel = null;
+        let remotePeerId = null; 
+        let isSharingScreen = false;
+        let isInitiator = false;
+
+        const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+        const CHAT_CHANNEL_LABEL = 'chat-and-activity';
+
+        async function joinRoom() {
+            const roomId = roomInput.value;
+            const userId = userInput.value;
+            
+            if (!roomId || !userId) return alert('Enter Room and User ID');
+            
+            // Cleanup existing connection if any
+            if (pc) pc.close();
+            if (ws) ws.close();
+
+            try {
+                // 1. Get media stream (Initial camera/mic)
+                localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                localVideo.srcObject = localStream;
+                screenShareBtn.disabled = false;
+                
+                // 2. Connect to Go Signaling Server
+                // Note: If you run your server on a different IP, change 'localhost'
+                ws = new WebSocket(`ws://localhost:8080/ws?roomId=${roomId}&userId=${userId}`);
+                ws.onmessage = handleSignalingMessage;
+                ws.onopen = () => {
+                    console.log('Connected to Go Signaling Server');
+                    
+                    // Set roles based on user ID for 1:1 test
+                    remotePeerId = (userId === 'User1') ? 'User2' : 'User1';
+                    isInitiator = (userId === 'User1');
+
+                    createPeerConnection();
+                    
+                    if (isInitiator) {
+                        // INITIATOR (User1) creates the data channel and the Offer
+                        createDataChannel(pc); 
+                        createOffer();
+                    }
+                };
+                
+                chatInput.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        sendChatMessage();
+                    }
+                });
+                chatInput.addEventListener('input', sendTypingIndicator);
+
+            } catch (error) {
+                console.error('Error joining room or getting media:', error);
+            }
+        }
+
+        // --- Core WebRTC Logic ---
+
+        function createPeerConnection() {
+            pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+            
+            // RECEIVER's side: listen for the data channel event
+            if (!isInitiator) {
+                pc.ondatachannel = (event) => {
+                    console.log('Received Data Channel from peer.');
+                    setupDataChannelEvents(event.channel);
+                };
+            }
+            
+            // Add initial local tracks
+            localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+            // Set up remote stream reception
+            pc.ontrack = (event) => {
+                console.log('Remote track received.');
+                if (remoteVideo.srcObject !== event.streams[0]) {
+                    remoteVideo.srcObject = event.streams[0];
+                }
+            };
+
+            // Handle ICE Candidates
+            pc.onicecandidate = (event) => {
+                if (event.candidate) {
+                    sendSignalingMessage('ice-candidate', event.candidate);
+                }
+            };
+            
+            // Trigger offer creation when stream changes or negotiation is needed
+            pc.onnegotiationneeded = createOffer; 
+        }
+
+        async function createOffer() {
+             try {
+                // Don't create offer if the local description is not ready (prevents race condition)
+                if (pc.signalingState !== "stable" && pc.signalingState !== "have-local-offer") return;
+                
+                const offer = await pc.createOffer();
+                await pc.setLocalDescription(offer);
+                sendSignalingMessage('offer', pc.localDescription);
+                console.log('Offer sent.');
+            } catch (error) {
+                console.error('Error creating offer:', error);
+            }
+        }
+
+        async function handleSignalingMessage(event) {
+            const msg = JSON.parse(event.data);
+            // console.log('Received Signaling:', msg.type);
+
+            switch (msg.type) {
+                case 'offer':
+                    await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+                    const answer = await pc.createAnswer();
+                    await pc.setLocalDescription(answer);
+                    sendSignalingMessage('answer', pc.localDescription);
+                    break;
+                case 'answer':
+                    await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+                    break;
+                case 'ice-candidate':
+                    // Add ICE candidate, ensuring it's not null and SDP is set
+                    if (msg.data) {
+                        try {
+                            await pc.addIceCandidate(new RTCIceCandidate(msg.data));
+                        } catch (e) {
+                            console.error('Error adding received ICE candidate:', e);
+                        }
+                    }
+                    break;
+            }
+        }
+
+        function sendSignalingMessage(type, data) {
+            if (!remotePeerId || ws.readyState !== WebSocket.OPEN) {
+                console.error("Cannot send signaling message. Connection not ready.");
+                return;
+            }
+
+            const message = JSON.stringify({ 
+                type: type, 
+                data: data,
+                targetId: remotePeerId // Always target the other peer
+            }); 
+            ws.send(message);
+        }
+        
+        // --- Data Channel Setup and Logic ---
+
+        function createDataChannel(peerConnection) {
+            // Initiator's side: create the channel
+            dataChannel = peerConnection.createDataChannel(CHAT_CHANNEL_LABEL, { ordered: true, maxRetransmits: 0 }); // Reliable & Ordered
+            setupDataChannelEvents(dataChannel);
+        }
+
+        function setupDataChannelEvents(dc) {
+            dataChannel = dc;
+
+            dc.onopen = () => {
+                console.log('Data Channel is OPEN. Chat enabled.');
+                chatInput.disabled = false;
+                sendChatButton.disabled = false;
+                appendMessage('System', 'Data Channel connected! Chat is live.', 'green');
+            };
+
+            dc.onclose = () => {
+                console.log('Data Channel closed.');
+                chatInput.disabled = true;
+                sendChatButton.disabled = true;
+                appendMessage('System', 'Data Channel closed.', 'red');
+            };
+
+            dc.onmessage = handleDataChannelMessage;
+            dc.onerror = (error) => console.error('Data Channel Error:', error);
+        }
+
+        function handleDataChannelMessage(event) {
+            try {
+                const message = JSON.parse(event.data);
+                
+                switch (message.type) {
+                    case 'chat':
+                        appendMessage(message.sender, message.payload, 'blue');
+                        break;
+                    case 'activity':
+                        handleActivity(message.payload);
+                        break;
+                    default:
+                        console.warn('Unknown data channel message type:', message.type);
+                }
+            } catch (e) {
+                console.error('Failed to parse data channel message:', e);
+            }
+        }
+
+        function sendChatMessage() {
+            const text = chatInput.value.trim();
+            if (text === '' || dataChannel.readyState !== 'open') return;
+
+            const chatMessage = {
+                type: 'chat',
+                sender: userInput.value,
+                payload: text,
+                timestamp: Date.now()
+            };
+
+            dataChannel.send(JSON.stringify(chatMessage));
+            appendMessage('You', text, 'darkblue'); // Display local message
+            chatInput.value = ''; // Clear input
+        }
+
+        function appendMessage(sender, text, color) {
+            const p = document.createElement('p');
+            p.innerHTML = `<strong style="color: ${color};">${sender}:</strong> ${text}`;
+            chatLog.appendChild(p);
+            chatLog.scrollTop = chatLog.scrollHeight; 
+        }
+        
+        // --- Activity Logic (Typing Indicator) ---
+        
+        let typingTimeout = null;
+        
+        function sendTypingIndicator() {
+            if (dataChannel && dataChannel.readyState === 'open') {
+                // 1. Send 'typing' status
+                sendActivity('typing');
+
+                // 2. Set a timeout to send 'stopped-typing' status if no more input
+                clearTimeout(typingTimeout);
+                typingTimeout = setTimeout(() => {
+                    sendActivity('stopped-typing');
+                }, 1000); // 1 second without typing
+            }
+        }
+
+        function sendActivity(status) {
+            if (dataChannel && dataChannel.readyState === 'open') {
+                const activityMessage = {
+                    type: 'activity',
+                    sender: userInput.value,
+                    payload: { status: status }
+                };
+                dataChannel.send(JSON.stringify(activityMessage));
+            }
+        }
+
+        function handleActivity(payload) {
+            if (payload.status === 'typing') {
+                remoteActivitySpan.textContent = 'Typing...';
+            } else if (payload.status === 'stopped-typing') {
+                remoteActivitySpan.textContent = '...';
+            }
+        }
+
+        // --- Screen Sharing Logic ---
+        
+        async function toggleScreenShare() {
+            if (isSharingScreen) {
+                await stopScreenShare();
+            } else {
+                await startScreenShare();
+            }
+            // Negotiation needed will be triggered by replaceTrack
+        }
+
+        async function startScreenShare() {
+            try {
+                const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+                const screenTrack = screenStream.getVideoTracks()[0];
+                
+                // Find the existing video sender
+                const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+                
+                if (sender) {
+                    await sender.replaceTrack(screenTrack);
+                    console.log('Replaced track with screen share.');
+                }
+
+                // Update UI and local video display
+                localVideo.srcObject = screenStream;
+                isSharingScreen = true;
+                screenShareBtn.textContent = 'Stop Screen Share';
+                
+                // Listen for when the user clicks 'Stop Sharing' on the browser's sharing UI
+                screenTrack.onended = stopScreenShare;
+
+            } catch (error) {
+                console.error('Error starting screen share:', error);
+                isSharingScreen = false;
+                screenShareBtn.textContent = 'Start Screen Share';
+            }
+        }
+
+        async function stopScreenShare() {
+            // Stop all tracks in the current stream (screen share)
+            if (localVideo.srcObject) {
+                localVideo.srcObject.getTracks().forEach(track => track.stop());
+            }
+
+            // Get the original camera stream again
+            const cameraStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+            const cameraTrack = cameraStream.getVideoTracks()[0];
+            
+            // Find the existing video sender
+            const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+            
+            // Replace the track back with the camera track
+            if (sender) {
+                await sender.replaceTrack(cameraTrack);
+                console.log('Replaced track with camera.');
+            }
+            
+            // Update UI and local video display
+            localVideo.srcObject = cameraStream;
+            localStream = cameraStream;
+            isSharingScreen = false;
+            screenShareBtn.textContent = 'Start Screen Share';
+        }
+    </script>
+</body>
+</html>
